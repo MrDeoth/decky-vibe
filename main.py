@@ -1,18 +1,26 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from contextlib import suppress
+import copy
+from dataclasses import dataclass
 from datetime import UTC, datetime
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import secrets
 import shutil
 import signal
 import tempfile
 import tomllib
 from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener
 from uuid import uuid4
 
 import decky
@@ -31,6 +39,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "enabledTools": "",
     "trustWorkdir": False,
 }
+MAX_ROUTINES = 50
+AUTH_BROWSER_BASE = "https://console.mistral.ai"
+AUTH_API_BASE = "https://console.mistral.ai/api"
+AUTH_START_URL = f"{AUTH_API_BASE}/vibe/sign-in"
+AUTH_POLL_INTERVAL = 3.0
 
 
 class RequestError(Exception):
@@ -39,6 +52,30 @@ class RequestError(Exception):
 
 class Stopped(Exception):
     pass
+
+
+class AuthError(Exception):
+    pass
+
+
+class AuthCancelled(Exception):
+    pass
+
+
+@dataclass(frozen=True)
+class AuthProcess:
+    process_id: str
+    sign_in_url: str
+    poll_url: str
+    expires_at: datetime
+
+
+class _NoRedirect(HTTPRedirectHandler):
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+_AUTH_OPENER = build_opener(_NoRedirect)
 
 
 def _sanitize_text(value: str, limit: int = 4000) -> str:
@@ -147,6 +184,10 @@ def _validate_settings(raw: Any, defaults: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _valid_session_id(value: Any) -> bool:
+    return isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,199}", value) is not None
+
+
 def _build_command(
     executable: str,
     settings: dict[str, Any],
@@ -168,7 +209,7 @@ def _build_command(
         str(settings["maxPrice"]),
     ]
     if resume:
-        command.extend(["--resume", session_id] if session_id else ["--continue"])
+        command.append(f"--resume={session_id}" if session_id else "--continue")
     if settings["trustWorkdir"]:
         command.append("--trust")
     tools = _parse_enabled_tools(settings["enabledTools"])
@@ -180,6 +221,159 @@ def _build_command(
     return command
 
 
+def _generate_pkce_pair() -> tuple[str, str]:
+    verifier = secrets.token_urlsafe(64)
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).decode("ascii").rstrip("=")
+    return verifier, challenge
+
+
+def _validate_auth_url(value: Any, base_url: str) -> str:
+    if not isinstance(value, str) or not value or len(value) > 4096:
+        raise AuthError("URL de connexion Mistral invalide.")
+    try:
+        current = urlsplit(value)
+        expected = urlsplit(base_url)
+        if (
+            current.scheme != "https"
+            or current.hostname != "console.mistral.ai"
+            or current.port not in (None, 443)
+            or current.username is not None
+            or current.password is not None
+        ):
+            raise AuthError("URL de connexion Mistral invalide.")
+        base_path = expected.path.rstrip("/")
+        if base_path and not (
+            current.path == base_path or current.path.startswith(f"{base_path}/")
+        ):
+            raise AuthError("URL de connexion Mistral invalide.")
+    except ValueError as exc:
+        raise AuthError("URL de connexion Mistral invalide.") from exc
+    return value
+
+
+def _https_json(method: str, url: str, payload: dict[str, Any] | None = None) -> dict[str, Any]:
+    _validate_auth_url(url, AUTH_API_BASE)
+    data = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {"Accept": "application/json", "User-Agent": "decky-vibe/0.2"}
+    if data is not None:
+        headers["Content-Type"] = "application/json"
+    request = Request(url, data=data, headers=headers, method=method)
+    try:
+        with _AUTH_OPENER.open(request, timeout=15) as response:
+            if not 200 <= response.status < 300:
+                raise AuthError(f"Le service de connexion Mistral a répondu {response.status}.")
+            _validate_auth_url(response.geturl(), AUTH_API_BASE)
+            body = response.read(65537)
+            if len(body) > 65536:
+                raise AuthError("Réponse de connexion Mistral trop volumineuse.")
+            result = json.loads(body)
+            if not isinstance(result, dict):
+                raise AuthError("Réponse de connexion Mistral invalide.")
+            return result
+    except AuthError:
+        raise
+    except (HTTPError, URLError, TimeoutError, OSError, ValueError) as exc:
+        raise AuthError("Le service de connexion Mistral est inaccessible.") from exc
+
+
+def _parse_auth_process(payload: dict[str, Any]) -> AuthProcess:
+    try:
+        process_id = payload["process_id"]
+        if not isinstance(process_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]{1,200}", process_id):
+            raise AuthError("Réponse de connexion Mistral invalide.")
+        expires_value = payload["expires_at"]
+        if not isinstance(expires_value, str):
+            raise AuthError("Réponse de connexion Mistral invalide.")
+        expires_at = datetime.fromisoformat(expires_value.replace("Z", "+00:00"))
+        if expires_at.tzinfo is None:
+            raise AuthError("Réponse de connexion Mistral invalide.")
+        return AuthProcess(
+            process_id=process_id,
+            sign_in_url=_validate_auth_url(payload["sign_in_url"], AUTH_BROWSER_BASE),
+            poll_url=_validate_auth_url(payload["poll_url"], AUTH_API_BASE),
+            expires_at=expires_at.astimezone(UTC),
+        )
+    except AuthError:
+        raise
+    except (KeyError, TypeError, ValueError) as exc:
+        raise AuthError("Réponse de connexion Mistral invalide.") from exc
+
+
+def _parse_env_line(line: str) -> tuple[str, str] | None:
+    stripped = line.strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    if stripped.startswith("export "):
+        stripped = stripped[7:].lstrip()
+    key, separator, value = stripped.partition("=")
+    key = key.strip()
+    if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", key):
+        return None
+    return key, value.strip()
+
+
+def _env_has_key(path: Path, expected_key: str) -> bool:
+    try:
+        if path.stat().st_size > 1_000_000:
+            return False
+        for line in path.read_text(encoding="utf-8").splitlines():
+            parsed = _parse_env_line(line)
+            if not parsed or parsed[0] != expected_key:
+                continue
+            if parsed[1].strip().strip("\"'").strip():
+                return True
+    except (OSError, UnicodeError):
+        return False
+    return False
+
+
+def _validate_routine_data(
+    raw: Any,
+    defaults: dict[str, Any],
+    existing: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise ValueError("Routine invalide.")
+    name = raw.get("name")
+    prompt = raw.get("prompt")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 80:
+        raise ValueError("Le nom de la routine doit contenir entre 1 et 80 caractères.")
+    if not isinstance(prompt, str) or not prompt.strip() or len(prompt.strip()) > MAX_PROMPT_LENGTH:
+        raise ValueError(f"Le prompt doit contenir entre 1 et {MAX_PROMPT_LENGTH} caractères.")
+    continue_session = raw.get("continueSession", False)
+    if not isinstance(continue_session, bool):
+        raise ValueError("continueSession doit être un booléen.")
+    raw_settings = raw.get("settings")
+    if not isinstance(raw_settings, dict):
+        raise ValueError("Reglages de routine invalides.")
+    settings = _validate_settings(
+        {**defaults, **raw_settings, "vibePath": defaults["vibePath"]},
+        defaults,
+    )
+    settings.pop("vibePath", None)
+    previous = existing or {}
+    routine_id = previous.get("id")
+    if not isinstance(routine_id, str) or not re.fullmatch(r"[A-Za-z0-9-]{1,100}", routine_id):
+        routine_id = str(uuid4())
+    session_id = previous.get("sessionId")
+    if not _valid_session_id(session_id):
+        session_id = None
+    now = datetime.now(UTC).isoformat()
+    created_at = previous.get("createdAt")
+    updated_at = previous.get("updatedAt")
+    return {
+        "id": routine_id,
+        "name": name.strip(),
+        "prompt": prompt.strip(),
+        "continueSession": continue_session,
+        "sessionId": session_id,
+        "settings": settings,
+        "createdAt": created_at if isinstance(created_at, str) else now,
+        "updatedAt": updated_at if isinstance(updated_at, str) else now,
+    }
+
+
 class Plugin:
     def __init__(self) -> None:
         home = Path(getattr(decky, "DECKY_USER_HOME", str(Path.home())))
@@ -189,9 +383,12 @@ class Plugin:
         self.settings_dir = settings_dir
         self.settings_path = settings_dir / "settings.json"
         self.history_path = settings_dir / "history.json"
+        self.routines_path = settings_dir / "routines.json"
         self.home = home
+        self.vibe_home = Path(os.environ.get("VIBE_HOME", str(home / ".vibe"))).expanduser()
         self.settings = self._default_settings()
         self.messages: list[dict[str, Any]] = []
+        self.routines: list[dict[str, Any]] = []
         self.session_id: str | None = None
         self.running = False
         self.stop_requested = False
@@ -200,6 +397,10 @@ class Plugin:
         self.vibe_available = False
         self.vibe_version: str | None = None
         self.vibe_error: str | None = None
+        self.auth_status = "unknown"
+        self.auth_error: str | None = None
+        self.login_task: asyncio.Task[None] | None = None
+        self.login_cancelled = False
         self._action_lock = asyncio.Lock()
 
     def _default_settings(self) -> dict[str, Any]:
@@ -209,12 +410,15 @@ class Plugin:
         return {
             "settings": dict(self.settings),
             "messages": [dict(message) for message in self.messages],
+            "routines": copy.deepcopy(self.routines),
             "sessionId": self.session_id,
             "running": self.running,
             "stopping": self.stop_requested,
             "vibeAvailable": self.vibe_available,
             "vibeVersion": self.vibe_version,
             "vibeError": self.vibe_error,
+            "authStatus": self.auth_status,
+            "authError": self.auth_error,
         }
 
     def _result(self, ok: bool = True, error: str | None = None) -> dict[str, Any]:
@@ -232,19 +436,22 @@ class Plugin:
             raise ValueError(f"Fichier trop volumineux: {path.name}")
         return json.loads(path.read_text(encoding="utf-8"))
 
-    def _write_json(self, path: Path, value: Any) -> None:
+    def _write_private(self, path: Path, content: str) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         descriptor, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
         temporary_path = Path(temporary_name)
         try:
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(value, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
+                handle.write(content)
             os.replace(temporary_path, path)
             os.chmod(path, 0o600)
         finally:
             with suppress(FileNotFoundError):
                 temporary_path.unlink()
+
+    def _write_json(self, path: Path, value: Any) -> None:
+        content = json.dumps(value, ensure_ascii=False, indent=2) + "\n"
+        self._write_private(path, content)
 
     def _load_settings(self) -> dict[str, Any]:
         defaults = self._default_settings()
@@ -268,16 +475,19 @@ class Plugin:
                 content = raw.get("content")
                 if not isinstance(content, str):
                     continue
-                messages.append({
+                message = {
                     "id": str(raw.get("id") or uuid4()),
                     "role": raw["role"],
                     "content": content[:MAX_PROMPT_LENGTH * 2],
                     "error": bool(raw.get("error", False)),
                     "timestamp": str(raw.get("timestamp") or ""),
-                })
+                }
+                if isinstance(raw.get("routineName"), str):
+                    message["routineName"] = raw["routineName"][:80]
+                messages.append(message)
             self.messages = messages
             session_id = data.get("sessionId")
-            self.session_id = session_id if isinstance(session_id, str) and session_id else None
+            self.session_id = session_id if _valid_session_id(session_id) else None
         except FileNotFoundError:
             return
         except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -292,15 +502,60 @@ class Plugin:
             "messages": self.messages[-MAX_HISTORY_MESSAGES:],
         })
 
-    def _append_message(self, role: str, content: str, error: bool = False) -> None:
-        self.messages.append({
+    def _append_message(
+        self,
+        role: str,
+        content: str,
+        error: bool = False,
+        routine_name: str | None = None,
+    ) -> None:
+        message: dict[str, Any] = {
             "id": str(uuid4()),
             "role": role,
             "content": content,
             "error": error,
             "timestamp": datetime.now(UTC).isoformat(),
-        })
+        }
+        if routine_name:
+            message["routineName"] = routine_name
+        self.messages.append(message)
         self.messages = self.messages[-MAX_HISTORY_MESSAGES:]
+
+    def _load_routines(self) -> None:
+        try:
+            data = self._read_json(self.routines_path, 2_000_000)
+            if not isinstance(data, dict) or not isinstance(data.get("routines"), list):
+                raise ValueError("Routines invalides")
+            routines = []
+            for raw in data["routines"][:MAX_ROUTINES]:
+                if not isinstance(raw, dict):
+                    continue
+                try:
+                    routines.append(self._validate_routine(raw, existing=raw))
+                except ValueError:
+                    continue
+            self.routines = routines
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            decky.logger.error("Invalid routines ignored: %s", type(exc).__name__)
+            self.routines = []
+
+    def _save_routines(self) -> None:
+        self._write_json(self.routines_path, {
+            "version": 1,
+            "routines": self.routines,
+        })
+
+    def _validate_routine(
+        self,
+        raw: Any,
+        existing: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        return _validate_routine_data(raw, self._default_settings(), existing)
+
+    def _find_routine(self, routine_id: str) -> dict[str, Any] | None:
+        return next((routine for routine in self.routines if routine["id"] == routine_id), None)
 
     def _resolve_executable(self, configured_path: str) -> str | None:
         raw = configured_path.strip() or "vibe"
@@ -324,6 +579,148 @@ class Plugin:
             except OSError:
                 continue
         return None
+
+    def _refresh_auth_status(self) -> None:
+        if self.login_task and not self.login_task.done():
+            return
+        configured = bool(os.environ.get("MISTRAL_API_KEY")) or _env_has_key(
+            self.vibe_home / ".env",
+            "MISTRAL_API_KEY",
+        )
+        self.auth_status = "configured" if configured else "missing"
+        self.auth_error = None
+
+    def _save_api_key(self, api_key: Any) -> None:
+        if not isinstance(api_key, str) or not re.fullmatch(r"[A-Za-z0-9._~+/=-]{8,512}", api_key):
+            raise AuthError("Réponse de connexion Mistral invalide.")
+        env_path = self.vibe_home / ".env"
+        try:
+            if env_path.exists():
+                if env_path.stat().st_size > 1_000_000:
+                    raise AuthError("Le fichier ~/.vibe/.env est trop volumineux.")
+                lines = env_path.read_text(encoding="utf-8").splitlines()
+            else:
+                lines = []
+            updated = []
+            replaced = False
+            for line in lines:
+                parsed = _parse_env_line(line)
+                if parsed and parsed[0] == "MISTRAL_API_KEY":
+                    if not replaced:
+                        updated.append(f"MISTRAL_API_KEY={api_key}")
+                        replaced = True
+                    continue
+                updated.append(line)
+            if not replaced:
+                updated.append(f"MISTRAL_API_KEY={api_key}")
+            self._write_private(env_path, "\n".join(updated).rstrip() + "\n")
+            os.environ["MISTRAL_API_KEY"] = api_key
+        except AuthError:
+            raise
+        except (OSError, UnicodeError) as exc:
+            raise AuthError("Impossible d’enregistrer la clé dans ~/.vibe/.env.") from exc
+
+    async def start_login(self) -> dict[str, Any]:
+        async with self._action_lock:
+            if self.running:
+                return self._result(False, "Arrêtez la requête avant de vous connecter.")
+            if self.login_task and not self.login_task.done():
+                return self._result(False, "Une connexion est déjà en cours.")
+            self.auth_status = "starting"
+            self.auth_error = None
+            self.login_cancelled = False
+            await self._emit_state()
+            try:
+                verifier, challenge = _generate_pkce_pair()
+                payload = await asyncio.to_thread(_https_json, "POST", AUTH_START_URL, {
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                })
+                process = _parse_auth_process(payload)
+            except AuthError as exc:
+                self.auth_status = "error"
+                self.auth_error = str(exc)
+                await self._emit_state()
+                return self._result(False, str(exc))
+            except Exception as exc:
+                decky.logger.error("Unexpected login start error: %s", type(exc).__name__)
+                self.auth_status = "error"
+                self.auth_error = "Impossible de démarrer la connexion Mistral."
+                await self._emit_state()
+                return self._result(False, self.auth_error)
+            self.auth_status = "waiting"
+            self.login_task = asyncio.create_task(self._complete_login(process, verifier))
+            await self._emit_state()
+            result = self._result()
+            result["signInUrl"] = process.sign_in_url
+            return result
+
+    async def cancel_login(self) -> dict[str, Any]:
+        async with self._action_lock:
+            if not self.login_task or self.login_task.done():
+                return self._result(False, "Aucune connexion en cours.")
+            self.login_cancelled = True
+            self.auth_status = "cancelling"
+            await self._emit_state()
+            return self._result()
+
+    async def _complete_login(self, process: AuthProcess, verifier: str) -> None:
+        try:
+            while True:
+                if self.login_cancelled:
+                    raise AuthCancelled()
+                if datetime.now(UTC) >= process.expires_at:
+                    raise AuthError("La connexion Mistral a expiré. Réessayez.")
+                payload = await asyncio.to_thread(_https_json, "GET", process.poll_url)
+                if self.login_cancelled:
+                    raise AuthCancelled()
+                status = payload.get("status")
+                if status == "pending":
+                    await asyncio.sleep(AUTH_POLL_INTERVAL)
+                    continue
+                if status == "completed":
+                    exchange_token = payload.get("exchange_token")
+                    if not isinstance(exchange_token, str) or not exchange_token or len(exchange_token) > 4096:
+                        raise AuthError("Réponse de connexion Mistral invalide.")
+                    exchange_url = (
+                        f"{AUTH_API_BASE}/vibe/sign-in/"
+                        f"{quote(process.process_id, safe='')}/exchange"
+                    )
+                    exchange = await asyncio.to_thread(_https_json, "POST", exchange_url, {
+                        "exchange_token": exchange_token,
+                        "code_verifier": verifier,
+                    })
+                    if self.login_cancelled:
+                        raise AuthCancelled()
+                    self._save_api_key(exchange.get("api_key"))
+                    self.auth_status = "configured"
+                    self.auth_error = None
+                    return
+                if status == "denied":
+                    raise AuthError("Connexion Mistral refusée.")
+                if status == "expired":
+                    raise AuthError("La connexion Mistral a expiré. Réessayez.")
+                if status == "error":
+                    raise AuthError("La connexion Mistral a échoué.")
+                raise AuthError("Réponse de connexion Mistral invalide.")
+        except AuthCancelled:
+            self.auth_status = "missing"
+            self.auth_error = None
+        except AuthError as exc:
+            self.auth_status = "error"
+            self.auth_error = str(exc)
+        except asyncio.CancelledError:
+            self.auth_status = "missing"
+            self.auth_error = None
+            raise
+        except Exception as exc:
+            decky.logger.error("Unexpected login completion error: %s", type(exc).__name__)
+            self.auth_status = "error"
+            self.auth_error = "La connexion Mistral a échoué."
+        finally:
+            if self.login_task is asyncio.current_task():
+                self.login_task = None
+            await self._emit_state()
 
     async def _refresh_vibe(self) -> None:
         executable = self._resolve_executable(self.settings["vibePath"])
@@ -362,9 +759,11 @@ class Plugin:
         self.settings_dir.mkdir(parents=True, exist_ok=True)
         self.settings = self._load_settings()
         self._load_history()
-        for path in (self.settings_path, self.history_path):
+        self._load_routines()
+        for path in (self.settings_path, self.history_path, self.routines_path):
             with suppress(OSError):
                 os.chmod(path, 0o600)
+        self._refresh_auth_status()
         await self._refresh_vibe()
         decky.logger.info("Vibe CLI plugin loaded")
 
@@ -373,6 +772,7 @@ class Plugin:
 
     async def check_vibe(self) -> dict[str, Any]:
         async with self._action_lock:
+            self._refresh_auth_status()
             await self._refresh_vibe()
             await self._emit_state()
             return self._result(self.vibe_available, self.vibe_error)
@@ -390,22 +790,89 @@ class Plugin:
             await self._emit_state()
             return self._result()
 
+    async def save_routine(self, raw_routine: dict[str, Any]) -> dict[str, Any]:
+        async with self._action_lock:
+            if self.running:
+                return self._result(False, "Arrêtez la requête avant de modifier les routines.")
+            existing = None
+            if isinstance(raw_routine, dict) and isinstance(raw_routine.get("id"), str) and raw_routine["id"]:
+                existing = self._find_routine(raw_routine["id"])
+                if not existing:
+                    return self._result(False, "Routine introuvable.")
+            if not existing and len(self.routines) >= MAX_ROUTINES:
+                return self._result(False, f"{MAX_ROUTINES} routines maximum.")
+            try:
+                routine = self._validate_routine(raw_routine, existing)
+                routine["updatedAt"] = datetime.now(UTC).isoformat()
+                updated = list(self.routines)
+                if existing:
+                    index = next(index for index, item in enumerate(updated) if item["id"] == existing["id"])
+                    updated[index] = routine
+                else:
+                    updated.append(routine)
+                self._write_json(self.routines_path, {"version": 1, "routines": updated})
+                self.routines = updated
+            except (OSError, ValueError) as exc:
+                return self._result(False, _sanitize_text(str(exc)))
+            await self._emit_state()
+            return self._result()
+
+    async def delete_routine(self, routine_id: str) -> dict[str, Any]:
+        async with self._action_lock:
+            if self.running:
+                return self._result(False, "Arrêtez la requête avant de modifier les routines.")
+            routine = self._find_routine(routine_id) if isinstance(routine_id, str) else None
+            if not routine:
+                return self._result(False, "Routine introuvable.")
+            updated = [item for item in self.routines if item["id"] != routine_id]
+            try:
+                self._write_json(self.routines_path, {"version": 1, "routines": updated})
+            except OSError as exc:
+                return self._result(False, _sanitize_text(str(exc)))
+            self.routines = updated
+            await self._emit_state()
+            return self._result()
+
     async def start_prompt(self, prompt: str, continue_session: bool) -> dict[str, Any]:
-        if not isinstance(prompt, str) or not prompt.strip():
-            return self._result(False, "Saisissez un message.")
-        prompt = prompt.strip()
-        if len(prompt) > MAX_PROMPT_LENGTH:
-            return self._result(False, f"Message limité à {MAX_PROMPT_LENGTH} caractères.")
+        return await self._start_request(prompt, continue_session, None)
+
+    async def start_routine(self, routine_id: str) -> dict[str, Any]:
+        return await self._start_request(None, False, routine_id)
+
+    async def _start_request(
+        self,
+        prompt: str | None,
+        continue_session: bool,
+        routine_id: str | None,
+    ) -> dict[str, Any]:
         async with self._action_lock:
             if self.running:
                 return self._result(False, "Une requête Vibe est déjà en cours.")
-            had_context = bool(self.session_id or self.messages)
-            resume = bool(continue_session and had_context)
-            if not continue_session:
-                self.messages = []
-                self.session_id = None
-            session_id = self.session_id
-            self._append_message("user", prompt)
+            routine = self._find_routine(routine_id) if routine_id else None
+            if routine_id and not routine:
+                return self._result(False, "Routine introuvable.")
+            routine_name = routine["name"] if routine else None
+            if routine:
+                prompt = routine["prompt"]
+                continue_session = routine["continueSession"]
+            if not isinstance(prompt, str) or not prompt.strip():
+                return self._result(False, "Saisissez un message.")
+            prompt = prompt.strip()
+            if len(prompt) > MAX_PROMPT_LENGTH:
+                return self._result(False, f"Message limité à {MAX_PROMPT_LENGTH} caractères.")
+            if routine:
+                settings = {**self.settings, **routine["settings"]}
+                session_id = routine.get("sessionId")
+                resume = bool(continue_session and session_id)
+            else:
+                settings = dict(self.settings)
+                had_context = bool(self.session_id or self.messages)
+                resume = bool(continue_session and had_context)
+                if not continue_session:
+                    self.messages = []
+                    self.session_id = None
+                session_id = self.session_id
+            self._append_message("user", prompt, routine_name=routine_name)
             try:
                 self._save_history()
             except OSError as exc:
@@ -414,9 +881,11 @@ class Plugin:
             self.stop_requested = False
             self.current_task = asyncio.create_task(self._run_prompt(
                 prompt=prompt,
-                settings=dict(self.settings),
+                settings=settings,
                 resume=resume,
                 session_id=session_id,
+                routine_id=routine_id,
+                routine_name=routine_name,
             ))
             await self._emit_state()
             return self._result()
@@ -450,9 +919,8 @@ class Plugin:
         return workdir
 
     def _session_root(self, workdir: Path) -> Path | None:
-        vibe_home = Path(os.environ.get("VIBE_HOME", str(self.home / ".vibe"))).expanduser()
-        save_dir = vibe_home / "logs" / "session"
-        for config_path in (vibe_home / "config.toml", workdir / ".vibe" / "config.toml"):
+        save_dir = self.vibe_home / "logs" / "session"
+        for config_path in (self.vibe_home / "config.toml", workdir / ".vibe" / "config.toml"):
             try:
                 data = tomllib.loads(config_path.read_text(encoding="utf-8"))
             except FileNotFoundError:
@@ -498,7 +966,7 @@ class Plugin:
                     continue
                 session_id = metadata.get("session_id")
                 environment = metadata.get("environment") or {}
-                if not isinstance(session_id, str) or not session_id:
+                if not _valid_session_id(session_id):
                     continue
                 if environment.get("working_directory") != str(workdir):
                     continue
@@ -530,6 +998,8 @@ class Plugin:
         settings: dict[str, Any],
         resume: bool,
         session_id: str | None,
+        routine_id: str | None,
+        routine_name: str | None,
     ) -> None:
         process: asyncio.subprocess.Process | None = None
         session_root: Path | None = None
@@ -577,28 +1047,51 @@ class Plugin:
                 stderr = _sanitize_text(stderr_bytes.decode("utf-8", errors="replace"))
                 raise RequestError(stderr or f"Vibe a échoué avec le code {process.returncode}.")
             response = _extract_assistant_response(stdout_bytes.decode("utf-8", errors="replace"))
-            self._append_message("assistant", response or "Vibe n’a renvoyé aucun texte.")
+            self._append_message(
+                "assistant",
+                response or "Vibe n’a renvoyé aucun texte.",
+                routine_name=routine_name,
+            )
         except Stopped:
-            self._append_message("assistant", "Requête arrêtée.")
+            self._append_message("assistant", "Requête arrêtée.", routine_name=routine_name)
         except asyncio.CancelledError:
             raise
         except RequestError as exc:
-            self._append_message("assistant", _sanitize_text(str(exc)), error=True)
+            self._append_message(
+                "assistant",
+                _sanitize_text(str(exc)),
+                error=True,
+                routine_name=routine_name,
+            )
         except OSError as exc:
-            self._append_message("assistant", _sanitize_text(f"Impossible d’exécuter Vibe: {exc}"), error=True)
+            self._append_message(
+                "assistant",
+                _sanitize_text(f"Impossible d’exécuter Vibe: {exc}"),
+                error=True,
+                routine_name=routine_name,
+            )
         except Exception as exc:
             decky.logger.error("Unexpected Vibe request error: %s", type(exc).__name__)
             self._append_message(
                 "assistant",
                 f"Erreur Vibe inattendue ({type(exc).__name__}).",
                 error=True,
+                routine_name=routine_name,
             )
         finally:
             if process and process.returncode is None:
                 await self._terminate_process(process)
             if workdir is not None:
                 discovered = self._discover_session_id(session_root, session_before, workdir)
-                if discovered:
+                if discovered and routine_id:
+                    routine = self._find_routine(routine_id)
+                    if routine:
+                        routine["sessionId"] = discovered
+                        try:
+                            self._save_routines()
+                        except OSError as exc:
+                            decky.logger.error("Could not save routine session: %s", type(exc).__name__)
+                elif discovered:
                     self.session_id = discovered
             self.current_process = None
             self.running = False
@@ -621,4 +1114,8 @@ class Plugin:
             except asyncio.TimeoutError:
                 task.cancel()
                 await asyncio.gather(task, return_exceptions=True)
+        if self.login_task and not self.login_task.done():
+            self.login_cancelled = True
+            self.login_task.cancel()
+            await asyncio.gather(self.login_task, return_exceptions=True)
         decky.logger.info("Vibe CLI plugin unloaded")

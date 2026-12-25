@@ -1,6 +1,6 @@
 {
   "name": "decky-vibe",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Interface Decky Loader pour Mistral Vibe CLI en mode Gaming",
   "type": "module",
   "private": true,
