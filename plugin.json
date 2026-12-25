@@ -1,0 +1,18 @@
+{
+  "name": "Vibe CLI",
+  "author": "MrDeoth",
+  "flags": [
+    "debug"
+  ],
+  "api_version": 1,
+  "publish": {
+    "tags": [
+      "mistral",
+      "vibe",
+      "ai",
+      "developer"
+    ],
+    "description": "Utilisez Mistral Vibe CLI depuis le mode Gaming du Steam Deck.",
+    "image": "https://opengraph.githubassets.com/1/MrDeoth/decky-vibe"
+  }
+}
